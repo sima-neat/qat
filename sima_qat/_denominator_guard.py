@@ -3,10 +3,11 @@
 A guard such as ``sum + 1e-6`` over a nonnegative sum, or ``clamp_min(norm,
 1e-6)``, keeps a denominator positive in floating point. INT8 fake quantization
 rounds the small epsilon to the zero code, so the division returns ``0 / 0``
-and training fails on NaN. While fake quantization is enabled, floor a guarded
-denominator at one grid step, the smallest positive value the grid holds.
-Divisions without such a guard are unchanged. Finalization freezes the floor,
-which ONNX exports as a scalar Clip.
+and training fails on NaN; a guarded reciprocal returns ``1 / 0`` the same
+way. While fake quantization is enabled, floor a guarded denominator at one
+grid step, the smallest positive value the grid holds. Divisions without such
+a guard are unchanged. Finalization freezes the floor, which ONNX exports as a
+scalar Clip.
 """
 
 from typing import Optional
@@ -42,6 +43,9 @@ _NONNEGATIVE = (
     _aten.sigmoid.default,
     _aten.softmax.int,
 )
+
+# Position of the denominator in each operation whose denominator can be floored.
+_DENOMINATOR_ARG = {_aten.div.Tensor: 1, _aten.reciprocal.default: 0}
 
 
 def denominator_floor(scale: torch.Tensor, fake_quant_enabled: torch.Tensor) -> torch.Tensor:
@@ -116,11 +120,15 @@ def _is_guarded_positive(gm: GraphModule, value) -> bool:
 
 
 def insert_denominator_floors(gm: GraphModule) -> None:
-    """Floor the fake-quantized denominator of each division the model guards."""
+    """Floor the fake-quantized denominator of each division or reciprocal the model guards.
+
+    ``1.0 / d`` traces to a reciprocal of ``d`` followed by a multiply.
+    """
     for division in list(gm.graph.nodes):
-        if division.op != "call_function" or division.target != _aten.div.Tensor:
+        if division.op != "call_function" or division.target not in _DENOMINATOR_ARG:
             continue
-        denominator = division.args[1]
+        index = _DENOMINATOR_ARG[division.target]
+        denominator = division.args[index]
         if _fake_quantizer(gm, denominator) is None or not _is_guarded_positive(gm, denominator):
             continue
         with gm.graph.inserting_before(division):
@@ -129,7 +137,7 @@ def insert_denominator_floors(gm: GraphModule) -> None:
             floor = gm.graph.call_function(denominator_floor, (scale, enabled))
             floored = gm.graph.call_function(_aten.clamp_min.Tensor, (denominator, floor))
         floored.meta[_FLOOR_META] = str(denominator.target)
-        division.update_arg(1, floored)
+        division.update_arg(index, floored)
     gm.recompile()
 
 
