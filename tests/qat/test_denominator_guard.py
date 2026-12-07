@@ -38,6 +38,15 @@ class ClampDivide(nn.Module):
         return x / y.clamp_min(1e-6)
 
 
+class Reciprocal(nn.Module):
+    def __init__(self, guarded: bool):
+        super().__init__()
+        self.guarded = guarded
+
+    def forward(self, d):
+        return 1.0 / (d.clamp_min(1e-6) if self.guarded else d)
+
+
 class SelfRatio(nn.Module):
     def __init__(self, clone: bool):
         super().__init__()
@@ -109,6 +118,45 @@ def test_frozen_floor_exports_as_clip_at_one_step(tmp_path) -> None:
     session = onnxruntime.InferenceSession(str(path), providers=["CPUExecutionProvider"])
     actual = session.run(None, {"x": x.numpy()})[0]
     assert torch.allclose(torch.from_numpy(actual), expected, atol=1e-6)
+
+
+def test_guarded_reciprocal_exports_clip_at_one_step(tmp_path) -> None:
+    d = torch.tensor([[1e-7, 1e-6, 0.5, 1.0]])
+    qat_model = sima_prepare_qat_model(Reciprocal(guarded=True), (d,), "cpu")
+    assert torch.isfinite(qat_model(d)).all()
+    sima_freeze_qat(qat_model)
+    (quantizer_name,) = [
+        node.meta["sima_denominator_floor"]
+        for node in qat_model.graph.nodes
+        if "sima_denominator_floor" in node.meta
+    ]
+    step = float(qat_model.get_submodule(quantizer_name).scale)
+    final = sima_finalize_qat_model(qat_model)
+    expected = final(d)
+    assert torch.isfinite(expected).all()
+
+    path = tmp_path / "reciprocal.onnx"
+    sima_export_onnx(final, (d,), str(path), input_names=["d"], output_names=["y"])
+    graph = onnx.load(str(path)).graph
+    constants = {item.name: onnx.numpy_helper.to_array(item) for item in graph.initializer}
+    for node in graph.node:
+        if node.op_type == "Constant":
+            constants[node.output[0]] = onnx.numpy_helper.to_array(node.attribute[0].t)
+    producers = {output: node for node in graph.node for output in node.output}
+    (reciprocal,) = [node for node in graph.node if node.op_type == "Reciprocal"]
+    floor = producers[reciprocal.input[0]]
+    assert floor.op_type == "Clip"
+    assert float(constants[floor.input[1]]) == pytest.approx(step)
+
+    session = onnxruntime.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+    actual = session.run(None, {"d": d.numpy()})[0]
+    assert torch.allclose(torch.from_numpy(actual), expected, atol=1e-6)
+
+
+def test_unguarded_reciprocal_is_not_floored() -> None:
+    d = torch.tensor([[0.0, 0.1, 0.5, 1.0]])
+    qat_model = sima_prepare_qat_model(Reciprocal(guarded=False), (d,), "cpu")
+    assert _floors(qat_model) == 0
 
 
 @pytest.mark.parametrize(
