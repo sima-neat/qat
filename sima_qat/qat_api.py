@@ -1218,7 +1218,12 @@ class SimaQatWrapper(GraphModule):
             raise RuntimeError("Only shift-aware QAT checkpoints are supported")
         compatible_state.setdefault('qat_frozen', torch.zeros_like(self.qat_frozen))
 
-        return super().load_state_dict(compatible_state, strict, assign)
+        result = super().load_state_dict(compatible_state, strict, assign)
+        # The freeze flag is serialized, but the BatchNorm graph rewrite is not.
+        # Restore inference statistics before the first resumed training step.
+        if self.meta['qat_state'] == 'scaffold' and bool(self.qat_frozen.item()):
+            _freeze_batchnorm_stats(self)
+        return result
 
 
 def check_graph_nodes(prepared_mod : GraphModule, device: torch.device) -> GraphModule:

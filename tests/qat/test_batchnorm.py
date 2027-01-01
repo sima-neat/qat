@@ -252,6 +252,42 @@ def test_running_statistics_stay_frozen_during_recovery() -> None:
     torch.testing.assert_close(model.bn.num_batches_tracked, batches, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("frozen", [False, True])
+def test_checkpoint_restores_batchnorm_recovery_behavior(device, frozen):
+    torch.manual_seed(7)
+    inputs = torch.randn(2, 3, 8, 8, device=device)
+    model = sima_prepare_qat_model(ConvBnModel(), (inputs,), device)
+    model(inputs)
+    if frozen:
+        sima_freeze_qat(model)
+    state = copy.deepcopy(model.state_dict())
+
+    resumed = sima_prepare_qat_model(ConvBnModel(), (inputs,), device)
+    resumed.load_state_dict(state)
+    assert resumed.training
+    assert bool(resumed.qat_frozen.item()) == frozen
+
+    # Resume immediately, without an extra train() call after loading.
+    recovery_inputs = inputs + 2
+    for candidate in (model, resumed):
+        optimizer = torch.optim.SGD(candidate.parameters(), lr=1e-3)
+        optimizer.zero_grad()
+        candidate(recovery_inputs).square().mean().backward()
+        optimizer.step()
+
+    for name in ("running_mean", "running_var", "num_batches_tracked"):
+        expected = getattr(model.bn, name)
+        torch.testing.assert_close(getattr(resumed.bn, name), expected, rtol=0, atol=0)
+        if frozen:
+            torch.testing.assert_close(expected, state[f"bn.{name}"], rtol=0, atol=0)
+    if not frozen:
+        assert model.bn.num_batches_tracked.item() > state["bn.num_batches_tracked"].item()
+
+    torch.testing.assert_close(resumed.conv.weight, model.conv.weight, rtol=0, atol=0)
+    assert not torch.equal(resumed.conv.weight, state["conv.weight"])
+
+
 @pytest.mark.parametrize(
     ("source", "inputs", "operator"),
     [
