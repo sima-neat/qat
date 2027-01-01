@@ -628,28 +628,54 @@ def _shift_ratios_are_realizable(
     )
 
 
+def _is_batchnorm_tracking_update(node: Node) -> bool:
+    return (
+        node.op == "call_function"
+        and node.target == torch.ops.aten.add_.Tensor
+        and len(node.args) >= 2
+        and getattr(node.args[0], "op", None) == "get_attr"
+        and str(node.args[0].target).endswith("num_batches_tracked")
+    )
+
+
 def _freeze_batchnorm_stats(module: GraphModule) -> None:
     """Keep exported BatchNorm nodes in inference-statistics mode during recovery."""
-    tracking_nodes = []
     for node in module.graph.nodes:
         if node.op == "call_function" and node.target == torch.ops.aten.batch_norm.default:
             if len(node.args) > 5 and node.args[5] is True:
+                node.meta["sima_frozen_batchnorm"] = True
                 args = list(node.args)
                 args[5] = False
                 node.args = tuple(args)
-        elif (
-            node.op == "call_function"
-            and node.target == torch.ops.aten.add_.Tensor
-            and len(node.args) >= 2
-            and getattr(node.args[0], "op", None) == "get_attr"
-            and str(node.args[0].target).endswith("num_batches_tracked")
-            and node.args[1] == 1
-        ):
-            tracking_nodes.append(node)
-
-    for node in tracking_nodes:
-        module.graph.erase_node(node)
+        elif _is_batchnorm_tracking_update(node) and node.args[1] == 1:
+            # Keep the update in its original graph position so an earlier,
+            # unfrozen checkpoint can reactivate it. Finalization removes it.
+            node.meta["sima_frozen_batch_counter"] = True
+            node.args = (node.args[0], 0, *node.args[2:])
     module.recompile()
+
+
+def _restore_batchnorm_stats(module: GraphModule) -> None:
+    """Restore BatchNorm updates disabled by freeze when resuming warm-up."""
+    changed = False
+    for node in module.graph.nodes:
+        if (
+            node.op == "call_function"
+            and node.target == torch.ops.aten.batch_norm.default
+            and node.meta.pop("sima_frozen_batchnorm", False)
+        ):
+            args = list(node.args)
+            args[5] = True
+            node.args = tuple(args)
+            changed = True
+        elif (
+            _is_batchnorm_tracking_update(node)
+            and node.meta.pop("sima_frozen_batch_counter", False)
+        ):
+            node.args = (node.args[0], 1, *node.args[2:])
+            changed = True
+    if changed:
+        module.recompile()
 
 
 def sima_freeze_qat(qat_model: GraphModule) -> GraphModule:
@@ -935,14 +961,8 @@ def _remove_batchnorm_tracking_updates(gm: GraphModule) -> None:
         return
     for node in list(gm.graph.nodes):
         if (
-            node.op == "call_function"
-            and node.target == torch.ops.aten.add_.Tensor
-            and len(node.args) >= 2
-            and getattr(node.args[0], "op", None) == "get_attr"
-            and str(getattr(node.args[0], "target", "")).endswith(
-                "num_batches_tracked"
-            )
-            and node.args[1] == 1
+            _is_batchnorm_tracking_update(node)
+            and (node.args[1] == 1 or node.meta.get("sima_frozen_batch_counter", False))
             and not node.users
         ):
             gm.graph.erase_node(node)
@@ -1165,6 +1185,8 @@ class SimaQatWrapper(GraphModule):
             move_exported_model_to_train(self)
             if bool(getattr(self, "qat_frozen", torch.tensor([0])).item()):
                 _freeze_batchnorm_stats(self)
+            else:
+                _restore_batchnorm_stats(self)
             self.training = True
         else:
             move_exported_model_to_eval(self)
@@ -1221,8 +1243,11 @@ class SimaQatWrapper(GraphModule):
         result = super().load_state_dict(compatible_state, strict, assign)
         # The freeze flag is serialized, but the BatchNorm graph rewrite is not.
         # Restore inference statistics before the first resumed training step.
-        if self.meta['qat_state'] == 'scaffold' and bool(self.qat_frozen.item()):
-            _freeze_batchnorm_stats(self)
+        if self.meta['qat_state'] == 'scaffold':
+            if bool(self.qat_frozen.item()):
+                _freeze_batchnorm_stats(self)
+            elif self.training:
+                _restore_batchnorm_stats(self)
         return result
 
 
